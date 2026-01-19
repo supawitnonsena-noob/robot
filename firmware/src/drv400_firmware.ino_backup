@@ -1,0 +1,203 @@
+#include <ModbusMaster.h>
+
+#define TEENSY_RS485_DIR_PIN 22
+#define MODBUS_SERIAL Serial5
+#define REG_ENABLE 44
+#define REG_CONTROL_MODE 0
+#define REG_SPEED_SOURCE 2
+#define REG_TARGET_SPEED 55
+#define REG_ENCODER 170
+
+ModbusMaster modbus_drive_left;
+ModbusMaster modbus_drive_right;
+
+void preTransmission()
+{
+  digitalWrite( TEENSY_RS485_DIR_PIN, 1 );
+}
+
+void postTransmission()
+{
+  digitalWrite( TEENSY_RS485_DIR_PIN, 0 );  
+}
+void setup() {
+  uint8_t result;
+  uint16_t mode;
+  // put your setup code here, to run once:
+  pinMode( TEENSY_RS485_DIR_PIN, OUTPUT );
+  digitalWrite( TEENSY_RS485_DIR_PIN, 0 );
+
+  Serial.begin( 115200 );
+  
+  MODBUS_SERIAL.begin( 38400 );
+
+  modbus_drive_left.begin( 1, MODBUS_SERIAL );
+  modbus_drive_left.preTransmission( preTransmission );
+  modbus_drive_left.postTransmission( postTransmission );
+  delay(3);
+  modbus_drive_right.begin( 2, MODBUS_SERIAL );
+  modbus_drive_right.preTransmission( preTransmission );
+  modbus_drive_right.postTransmission( postTransmission );
+ 
+  delay(10);
+  result = modbus_drive_left.writeSingleRegister( REG_CONTROL_MODE, 1 );//Speed Mode
+  delay(3);
+  result = modbus_drive_right.writeSingleRegister( REG_CONTROL_MODE, 1 );//Speed Mode
+  delay(3);
+  result = modbus_drive_left.writeSingleRegister( REG_SPEED_SOURCE, 0 );//Internal Source
+  delay(3);
+  result = modbus_drive_right.writeSingleRegister( REG_SPEED_SOURCE, 0 );//Internal Source
+  delay(3);
+  result = modbus_drive_left.writeSingleRegister( REG_TARGET_SPEED, 0 );
+  delay(3);
+  result = modbus_drive_right.writeSingleRegister( REG_TARGET_SPEED, 0 );
+  delay(3);
+  result = modbus_drive_left.writeSingleRegister( REG_ENABLE, 1 );
+  delay(3);
+  result = modbus_drive_right.writeSingleRegister( REG_ENABLE, 1 );
+  delay(3);
+}
+
+uint16_t count = 0;
+int16_t cmd_speed_1=0, cmd_speed_2=0;
+
+void loop() {
+  // put your main code here, to run repeatedly:
+  uint8_t result;
+  uint16_t mode;
+  
+  if( count == 0 )
+  {
+      cmd_speed_1 = 0;
+      result = modbus_drive_left.writeSingleRegister( REG_TARGET_SPEED, cmd_speed_1 );
+      if( result != modbus_drive_left.ku8MBSuccess )
+        Serial.println("CMD Error! 0");  
+      delay(3); 
+
+      cmd_speed_2 = 25;
+      result = modbus_drive_right.writeSingleRegister( REG_TARGET_SPEED, cmd_speed_2 );
+      if( result != modbus_drive_right.ku8MBSuccess )
+        Serial.println("CMD Error! 0");  
+
+  }
+  /*
+  else if( count == 300 )
+  {
+      cmd_speed_1 = -25;
+      result = modbus_drive_left.writeSingleRegister( REG_TARGET_SPEED, cmd_speed_1 );
+      if( result != modbus_drive_left.ku8MBSuccess )
+        Serial.println("CMD Error! 30");
+      delay(3); 
+      cmd_speed_2 = 25;
+      result = modbus_drive_right.writeSingleRegister( REG_TARGET_SPEED, cmd_speed_2 );
+      if( result != modbus_drive_right.ku8MBSuccess )
+        Serial.println("CMD Error! 30");
+  }
+  else if( count == 600 )
+  {
+      cmd_speed_1 = cmd_speed_2 = 0;
+      result = modbus_drive_left.writeSingleRegister( REG_TARGET_SPEED, cmd_speed_1 );
+      if( result != modbus_drive_left.ku8MBSuccess )
+        Serial.println("CMD Error! 60");
+      delay(3);  
+      result = modbus_drive_right.writeSingleRegister( REG_TARGET_SPEED, cmd_speed_2 );
+      if( result != modbus_drive_right.ku8MBSuccess )
+        Serial.println("CMD Error! 60");
+  }
+  else if( count == 900 )
+  {
+      result = modbus_drive_left.writeSingleRegister( REG_ENABLE, 0 );
+      if( result != modbus_drive_left.ku8MBSuccess )
+        Serial.println("CMD Error! 90");
+      delay(3);
+      result = modbus_drive_right.writeSingleRegister( REG_ENABLE, 0 );
+      if( result != modbus_drive_right.ku8MBSuccess )
+        Serial.println("CMD Error! 90");
+
+  }
+  else if( count == 1000 )
+  {
+      result = modbus_drive_left.writeSingleRegister( REG_ENABLE, 1 );
+      if( result != modbus_drive_left.ku8MBSuccess )
+        Serial.println("CMD Error! 120");
+      delay(3);
+      result = modbus_drive_right.writeSingleRegister( REG_ENABLE, 1 );
+      if( result != modbus_drive_right.ku8MBSuccess )
+        Serial.println("CMD Error! 120");
+      count = -1;
+  }
+  */
+  count ++;
+  delay(10);
+  result = modbus_drive_left.readHoldingRegisters( REG_ENCODER, 2 );
+  if( result == modbus_drive_left.ku8MBSuccess )
+  {
+      uint16_t lower_byte = modbus_drive_left.getResponseBuffer( 0 );
+      uint16_t upper_byte = modbus_drive_left.getResponseBuffer( 1 );
+      int32_t encoder = upper_byte << 16 | lower_byte;
+      Serial.print("Left: CMD Speed : "); Serial.print(cmd_speed_1); Serial.print(", Encoder :"); Serial.println(encoder);
+  }
+  else
+  {
+      Serial.println("Read Encoder Error!");  
+      delay(1000);
+      return;
+  }
+  delay(10);
+  result = modbus_drive_right.readHoldingRegisters( REG_ENCODER, 2 );
+  if( result == modbus_drive_right.ku8MBSuccess )
+  {
+      uint16_t lower_byte = modbus_drive_right.getResponseBuffer( 0 );
+      uint16_t upper_byte = modbus_drive_right.getResponseBuffer( 1 );
+      int32_t encoder = upper_byte << 16 | lower_byte;
+      Serial.print("Right: CMD Speed : "), Serial.print(cmd_speed_2); Serial.print(", Encoder :"); Serial.println(encoder);
+  }
+  else
+  {
+      Serial.println("Read Encoder Error!");  
+      delay(1000);
+      return;
+  }
+  delay(100);
+/*
+
+  result = modbus_drive_left.readHoldingRegisters(REG_CONTROL_MODE, 1);
+  if( result == modbus_drive_left.ku8MBSuccess )
+  {
+      mode = modbus_drive_left.getResponseBuffer(REG_CONTROL_MODE);
+      Serial.print("Mode "); Serial.print(mode); Serial.println("");
+      delay(3);
+      if( mode == 0 )
+      {
+          mode = 1;
+          result = modbus_drive_left.writeSingleRegister(REG_CONTROL_MODE, mode);
+          if( result == modbus_drive_left.ku8MBSuccess )
+          {
+              Serial.println("Write Success");  
+          }
+          else
+          {
+              Serial.println("Write Error");  
+          }
+      }
+      else
+      {
+          mode = 0;
+          result = modbus_drive_left.writeSingleRegister(REG_CONTROL_MODE, mode);
+          if( result == modbus_drive_left.ku8MBSuccess )
+          {
+              Serial.println("Write Success");  
+          }
+          else
+          {
+              Serial.println("Write Error");  
+          }        
+      }
+  }
+  else
+  {
+      Serial.println("Error!");  
+  }
+  delay(5000); 
+  */
+}

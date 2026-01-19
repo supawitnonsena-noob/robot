@@ -1,0 +1,814 @@
+#if (ARDUINO >= 100)
+    #include <Arduino.h>
+#else
+    #include <WProgram.h>
+#endif
+
+#include <Servo.h>
+#include <string>
+//#include <SimpleKalmanFilter.h>
+#include "ros.h"
+#include "ros/time.h"
+//header file for publishing velocities for odom
+#include "lino_msgs/Velocities.h"
+//header file for cmd_subscribing to "cmd_vel"
+#include "geometry_msgs/Twist.h"
+#include "sensor_msgs/Range.h"
+//header file for pid server
+//#include "lino_msgs/PID.h"
+//header file for imu
+#include "lino_msgs/Imu.h"
+
+#include "lino_base_config.h"
+//#include "Motor.h"
+#include "Kinematics.h"
+//#include "PID.h"
+#include "Imu.h"
+#include "MotionGenerator.h"
+//#include "Urm4parser.h"
+
+#include <std_msgs/Byte.h>
+#include <std_msgs/UInt8MultiArray.h>
+/*
+#define ENCODER_OPTIMIZE_INTERRUPTS // comment this out on Non-Teensy boards
+#include "Encoder.h"
+*/
+#include "Encoder2RPM.h"
+#define IMU_PUBLISH_RATE 20 //hz
+#define COMMAND_RATE 20 //hz
+#define DEBUG_RATE 5
+#define BLINK_RATE 2 
+
+#include <ModbusMaster.h>
+#define MODBUS_WAIT_TIME 3
+#define TEENSY_RS485_DIR_PIN 22
+#define MODBUS_SERIAL Serial5
+#define REG_ENABLE 44
+#define REG_CONTROL_MODE 0
+#define REG_SPEED_SOURCE 2
+#define REG_TARGET_SPEED 55
+#define REG_ENCODER 170
+
+ModbusMaster modbus_drive_left;
+ModbusMaster modbus_drive_right;
+
+void preTransmission() { digitalWrite( TEENSY_RS485_DIR_PIN, 1); }
+void postTransmission() { digitalWrite( TEENSY_RS485_DIR_PIN, 0); }
+Encoder2RPM motor_encoder_left( COUNTS_PER_REV );
+Encoder2RPM motor_encoder_right( COUNTS_PER_REV );
+
+/*
+Encoder motor_encoder_left(MOTOR2_ENCODER_A, MOTOR2_ENCODER_B, COUNTS_PER_REV); 
+Encoder motor_encoder_right(MOTOR1_ENCODER_A, MOTOR1_ENCODER_B, COUNTS_PER_REV);
+
+#include "PPM_Signal.h"
+PPM_Signal remote_chs(PPM_SIGNAL_PIN);
+*/
+
+MotionGenerator motor_right_profilegen(200,400,0);
+MotionGenerator motor_left_profilegen(200,400,0);
+/*
+Controller motor_right_controller(Controller::MOTOR_DRIVER, MOTOR1_PWM, MOTOR1_DIR, 0);
+Controller motor_left_controller(Controller::MOTOR_DRIVER, MOTOR2_PWM, MOTOR2_DIR, 0); 
+
+const int pwm_max = 200;
+const int pwm_min = -200;
+
+PID motor_right_pid(pwm_min, pwm_max, K_P, K_I, K_D);
+PID motor_left_pid(pwm_min, pwm_max, K_P, K_I, K_D);
+*/
+float target_motor_rpm_left = 0;
+int16_t smooth_motor_rpm_left = 0;
+float target_motor_rpm_right = 0;
+int16_t smooth_motor_rpm_right = 0;
+
+Kinematics kinematics(Kinematics::LINO_BASE, MAX_RPM, WHEEL_DIAMETER, FR_WHEELS_DISTANCE, LR_WHEELS_DISTANCE);
+
+enum ControlMode{
+    AUTO_MODE=0,
+    MANUAL_MODE=1,
+    BRAKE_MODE=2,
+    ABR_BRAKE_MODE=3
+};
+
+ControlMode ctr_mode = AUTO_MODE;
+
+float g_req_linear_vel_x = 0;
+float g_req_linear_vel_y = 0;
+float g_req_angular_vel_z = 0;
+
+unsigned long g_prev_command_time = 0;
+
+//callback function prototypes
+void commandCallback(const geometry_msgs::Twist& cmd_msg);
+void ioCallback(const std_msgs::Byte& io_msg);
+//void PIDCallback(const lino_msgs::PID& pid);
+
+ros::NodeHandle nh;
+
+/*
+sensor_msgs::Range range_left;
+sensor_msgs::Range range_right;
+SimpleKalmanFilter kf_left(0.01, 0.01, 0.05);
+SimpleKalmanFilter kf_right(0.01, 0.01, 0.05);
+ros::Publisher pub_range_left("/ultrasound_left", &range_left);
+ros::Publisher pub_range_right("/ultrasound_right", &range_right);
+
+unsigned int old_sensor_reading[2];
+
+float left_sensor;
+float right_sensor;
+float left_sensor_kf;
+float right_sensor_kf;
+*/
+bool b_rosConnected = false;
+bool b_EnableDrive = false;
+bool b_Door_Active = false; 
+bool b_Blink = false;
+bool b_Move = false;
+bool b_Bumper = false;
+bool b_TouchlessSwitch = false;
+bool b_DRV400 = true;
+unsigned long prev_io_time = 0;
+bool b_Emergency = true;
+
+ros::Subscriber<geometry_msgs::Twist> cmd_sub("cmd_vel", commandCallback);
+//ros::Subscriber<lino_msgs::PID> pid_sub("pid", PIDCallback);
+ros::Subscriber<std_msgs::Byte> io_sub("inout", ioCallback);
+
+lino_msgs::Imu raw_imu_msg;
+ros::Publisher raw_imu_pub("raw_imu", &raw_imu_msg);
+
+lino_msgs::Velocities raw_vel_msg;
+ros::Publisher raw_vel_pub("raw_vel", &raw_vel_msg);
+
+std_msgs::UInt8MultiArray rbStates_msg;
+ros::Publisher rbStates_pub("rbStates", &rbStates_msg);
+/*
+///// Ultrasonic Functions /////
+int returnLastValidRead(unsigned int sensorArray, unsigned int cm)
+{
+   if( cm != 0 )
+      return old_sensor_reading[sensorArray] = cm;
+   else
+      return old_sensor_reading[sensorArray];
+}
+
+void applyKF()
+{
+   left_sensor = returnLastValidRead(1, urmData[1])*0.01;
+   right_sensor = returnLastValidRead(0, urmData[0])*0.01;
+   left_sensor_kf = kf_left.updateEstimate(left_sensor);
+   right_sensor_kf = kf_right.updateEstimate(right_sensor); 
+}
+//////////////////////////////
+*/
+void setup()
+{
+    uint16_t mode;
+    /*
+    pinMode( TEENSY_RS485_DIR_PIN, OUTPUT);
+    digitalWrite( TEENSY_RS485_DIR_PIN, 0);
+    MODBUS_SERIAL.begin(38400);
+    modbus_drive_left.begin(1, MODBUS_SERIAL);
+    modbus_drive_left.preTransmission(preTransmission);
+    modbus_drive_left.postTransmission(postTransmission);
+    delay(MODBUS_WAIT_TIME);
+    modbus_drive_right.begin(2, MODBUS_SERIAL);
+    modbus_drive_right.preTransmission(preTransmission);
+    modbus_drive_right.postTransmission(postTransmission);
+    delay(MODBUS_WAIT_TIME);
+    modbus_drive_left.writeSingleRegister( REG_CONTROL_MODE, 1 );
+    delay(MODBUS_WAIT_TIME);
+    modbus_drive_left.writeSingleRegister( REG_SPEED_SOURCE, 0 ); 
+    delay(MODBUS_WAIT_TIME);
+    modbus_drive_left.writeSingleRegister( REG_TARGET_SPEED, 0 );
+    delay(MODBUS_WAIT_TIME);
+    modbus_drive_right.writeSingleRegister( REG_CONTROL_MODE, 1 ); 
+    delay(MODBUS_WAIT_TIME);
+    modbus_drive_right.writeSingleRegister( REG_SPEED_SOURCE, 0 ); 
+    delay(MODBUS_WAIT_TIME);
+    modbus_drive_right.writeSingleRegister( REG_TARGET_SPEED, 0 );
+    */
+    pinMode(TEENSY_LED_PIN, OUTPUT);
+ 
+    pinMode(STATUS_LED_PIN, OUTPUT);
+    delay(1);
+    digitalWrite(STATUS_LED_PIN, LOW);
+  
+    pinMode(TOUCHLESS_SWITCH_PIN, INPUT);
+
+    pinMode(EMERGENCY_PIN, INPUT);
+    delay(1);
+    if( digitalRead(EMERGENCY_PIN) == 0 )
+        b_Emergency = true;
+    else
+        b_Emergency = false;
+    
+    nh.initNode();
+    nh.getHardware()->setBaud(57600);
+    //nh.subscribe(pid_sub);
+    nh.subscribe(cmd_sub);
+   
+    nh.subscribe(io_sub);
+
+    nh.advertise(raw_vel_pub);
+    nh.advertise(raw_imu_pub);
+/*
+    nh.advertise(pub_range_left);
+    nh.advertise(pub_range_right);
+ 
+    range_left.radiation_type = sensor_msgs::Range::ULTRASOUND;
+    range_left.header.frame_id = "ultrasound_left";
+    range_left.field_of_view = 0.5236;
+    range_left.min_range = 0.04;
+    range_left.max_range = 5.0;
+    
+    range_right.radiation_type = sensor_msgs::Range::ULTRASOUND;
+    range_right.header.frame_id = "ultrasound_right";
+    range_right.field_of_view = 0.5236;
+    range_right.min_range = 0.04;
+    range_right.max_range = 5.0;
+*/
+    int msg_data_length = 4;
+    rbStates_msg.layout.dim = (std_msgs::MultiArrayDimension *)malloc(sizeof(std_msgs::MultiArrayDimension));
+    rbStates_msg.layout.dim[0].label = "RobotState";
+    rbStates_msg.layout.dim[0].size = msg_data_length; // 0 - EMG, 1 - Bumper, 2 - Touchless Switch, 3 - Drv400 State
+    rbStates_msg.layout.dim[0].stride = 1;
+    rbStates_msg.layout.data_offset = 0;
+    rbStates_msg.data = (unsigned char*)malloc(sizeof(unsigned char)*msg_data_length);
+    rbStates_msg.data[0] = 0; 
+    rbStates_msg.data[1] = 1; 
+    rbStates_msg.data[2] = 1;
+    rbStates_msg.data[3] = 1;
+    rbStates_msg.data_length = msg_data_length;
+    nh.advertise(rbStates_pub); 
+    //Set Enable Drive
+    pinMode(ENABLE_DRIVE_PIN, OUTPUT);
+    delay(1);
+    digitalWrite(ENABLE_DRIVE_PIN, LOW); 
+    b_EnableDrive = false;
+    /*
+    //Set Auto Door
+    pinMode(AUTO_DOOR_PIN_1, OUTPUT);
+    pinMode(AUTO_DOOR_PIN_2, OUTPUT);
+    delay(1);
+    digitalWrite(AUTO_DOOR_PIN_1, LOW);
+    digitalWrite(AUTO_DOOR_PIN_2, HIGH);
+    delay(1000);
+    digitalWrite(AUTO_DOOR_PIN_2, LOW);
+    //Set Bumper
+    pinMode(BUMPER_PIN, INPUT); 
+    */ 
+    /*
+    delay(MODBUS_WAIT_TIME);
+    modbus_drive_left.writeSingleRegister( REG_ENABLE, 0 );
+    delay(MODBUS_WAIT_TIME); 
+    modbus_drive_right.writeSingleRegister( REG_ENABLE, 0 );
+    */
+    while (!nh.connected())
+    {
+        nh.spinOnce();
+    }
+    nh.loginfo("LINOBASE CONNECTED");
+    //* Disable For Now 
+    //Enable Drive 
+    digitalWrite(ENABLE_DRIVE_PIN, HIGH);
+    b_EnableDrive = true;
+
+    /*
+    delay(MODBUS_WAIT_TIME);
+    modbus_drive_left.writeSingleRegister( REG_ENABLE, 1 );
+    delay(MODBUS_WAIT_TIME); 
+    modbus_drive_right.writeSingleRegister( REG_ENABLE, 1 );
+    */
+    //*/
+    /*
+    delay(1);
+    motor_right_pid.set_deadband_comp( 14, -14 );
+    motor_left_pid.set_deadband_comp( 14, -14 );
+    urmInit();
+    */
+}
+
+int gBuffers[10];
+int t_count = 0;
+int t_cmd = 0;
+int t_dir = 1;
+
+void loop()
+{
+    uint8_t result;
+    
+    if( !nh.connected() && b_EnableDrive )
+    {
+        b_EnableDrive = true;
+        /*
+        delay(MODBUS_WAIT_TIME);
+        result = modbus_drive_left.writeSingleRegister( REG_ENABLE, 1 );
+        delay(MODBUS_WAIT_TIME); 
+        result = modbus_drive_right.writeSingleRegister( REG_ENABLE, 1 );
+        */ 
+        nh.spinOnce();
+        return;
+    }
+    else if( nh.connected() && !b_EnableDrive )
+    {
+        b_EnableDrive = false;
+        /*delay(MODBUS_WAIT_TIME);
+        result = modbus_drive_left.writeSingleRegister( REG_ENABLE, 0 );
+        delay(MODBUS_WAIT_TIME); 
+        result = modbus_drive_right.writeSingleRegister( REG_ENABLE, 0 );
+    */
+    }
+    
+    static unsigned long prev_control_time = 0;
+    static unsigned long prev_imu_time = 0;
+    static unsigned long prev_debug_time = 0;
+    static unsigned long prev_blink_time = 0;
+    static bool imu_is_initialized;
+    //static unsigned long prev_urm4_time = 0;
+    //this block drives the robot based on defined rate
+    if ((millis() - prev_control_time) >= (1000 / COMMAND_RATE))
+    {
+/*
+        int32_t * chs = remote_chs.read_rc();
+        if( b_Door_Active == false )
+        {
+            prev_io_time = millis(); 
+            b_Door_Active = true;
+            if( chs[4] > 550 )
+            {
+                digitalWrite(AUTO_DOOR_PIN_1, HIGH);
+                digitalWrite(AUTO_DOOR_PIN_2, LOW);
+            }
+            else if( chs[4] > 0 && chs[4] < 450 )
+            {
+                digitalWrite(AUTO_DOOR_PIN_1, LOW);
+                digitalWrite(AUTO_DOOR_PIN_2, HIGH);
+            }
+        }
+        else if( (millis() - prev_io_time) >= 3000 )
+        {
+            b_Door_Active = false; 
+            digitalWrite(AUTO_DOOR_PIN_1, LOW);
+            digitalWrite(AUTO_DOOR_PIN_2, LOW);
+        }
+
+        if( chs[6] > 800 )
+        {
+            ctr_mode = ABR_BRAKE_MODE;
+            target_motor_rpm_right = 0;
+            target_motor_rpm_left = 0;
+        }
+        else if( chs[6] > 300 )
+        {
+            ctr_mode = BRAKE_MODE;
+            target_motor_rpm_right = 0;
+            target_motor_rpm_left = 0;
+        }
+        else if( chs[5] < 250 )
+        {
+	        ctr_mode = AUTO_MODE;
+            if( b_EnableDrive && !nh.connected() )
+            {
+                digitalWrite(ENABLE_DRIVE_PIN, LOW);
+                b_EnableDrive = false;
+            }
+            else if( b_EnableDrive == false && nh.connected() )
+            {
+                digitalWrite(ENABLE_DRIVE_PIN, HIGH);
+                b_EnableDrive = true;
+            }
+        }
+        else
+        {
+            ctr_mode = MANUAL_MODE;
+            if( !b_EnableDrive )
+            {
+                digitalWrite(ENABLE_DRIVE_PIN, HIGH);
+                digitalWrite(STATUS_LED_PIN, HIGH);
+                b_EnableDrive = true;
+            }
+#define NORMAL_X_SPEED 0.15
+#define NORMAL_Z_SPEED 0.4
+            float vel_x = 0., vel_z = 0.;
+            if( chs[2] > 550 )
+                vel_x = NORMAL_X_SPEED;
+            else if( chs[2] < 450 )
+                vel_x = -NORMAL_X_SPEED;
+            if( chs[1] > 550 )
+                vel_z = -NORMAL_Z_SPEED;
+            else if( chs[1] < 450 )
+                vel_z = NORMAL_Z_SPEED;
+            float scale = 1.0;
+            if( chs[3] > 800 )
+                scale = 2.0;
+            else if( chs[3] > 600 )
+                scale = 1.5
+            else
+                scale = 0.25;
+            Kinematics::rpm req_rpm = kinematics.getRPM(vel_x*scale, 0, vel_z*scale);
+            target_motor_rpm_right = req_rpm.motor_right;
+            target_motor_rpm_left = req_rpm.motor_left;
+        } 
+        if( DEBUG )
+        {
+            gBuffers[0] = ctr_mode;
+            gBuffers[1] = chs[2];
+            gBuffers[2] = chs[3];
+            gBuffers[3] = chs[4];
+            gBuffers[4] = chs[5];
+            gBuffers[5] = chs[6];
+        }
+*/
+/*
+///////////////
+        bool rbStates_changed = false;
+// Check Bumper
+        int bumper_in = digitalRead(BUMPER_PIN);
+        if( bumper_in == 0 )
+        {
+            ctr_mode = ABR_BRAKE_MODE;
+            if( !b_Bumper )
+            {
+                b_Bumper = true; //Send this state all the time.
+                rbStates_msg.data[1] = 0;
+                rbStates_changed = true; 
+            }
+        }
+        else if( bumper_in == 1 )
+        {
+            if( b_Bumper )
+            {
+                b_Bumper = false;
+                rbStates_msg.data[1] = 1;
+                rbStates_changed = true;
+            }
+        }
+// Touch Switch
+        int touchless_in = digitalRead(TOUCHLESS_SWITCH_PIN);
+        if( touchless_in == 0 && !b_TouchlessSwitch )
+        {
+            b_TouchlessSwitch = true;
+            rbStates_msg.data[2] = 0;
+            rbStates_changed = true;
+        }
+        else if( touchless_in == 1 && b_TouchlessSwitch )
+        {
+            b_TouchlessSwitch = false;
+            rbStates_msg.data[2] = 1;
+            rbStates_changed = true;
+        }
+// Emergency Switch
+       int emergency_in = digitalRead(EMERGENCY_PIN);
+       if( b_Emergency && emergency_in == 0 )
+        {
+            b_Emergency = false;
+            rbStates_msg.data[0] = 0;
+            rbStates_changed = true;
+        }
+        else if( !b_Emergency && emergency_in == 1 )
+        {
+            b_Emergency = true;
+            rbStates_msg.data[0] = 1;
+            rbStates_changed = true;
+        }
+////////////////////////////////////////////////////////////
+        if( rbStates_changed )
+            rbStates_pub.publish(&rbStates_msg);
+////////////////////////////////////////////////////////////      
+*/
+        moveBase();
+        prev_control_time = millis();
+    }
+/*    
+    runUrm4();
+    if ((millis() - prev_urm4_time) > 50 )
+    {
+        applyKF();
+
+        range_left.range = left_sensor_kf;
+        range_right.range = right_sensor_kf; 
+        
+        range_left.header.stamp = nh.now();
+        range_right.header.stamp = nh.now();
+
+        pub_range_left.publish(&range_left);
+        pub_range_right.publish(&range_right);
+        prev_urm4_time = millis();
+    }
+*/
+    //this block stops the motor when no command is received
+    if ((millis() - g_prev_command_time) >= 400)
+    {
+        stopBase();
+    }
+
+    //this block publishes the IMU data based on defined rate
+    if ((millis() - prev_imu_time) >= (1000 / IMU_PUBLISH_RATE))
+    {
+        //sanity check if the IMU is connected
+        if (!imu_is_initialized)
+        {
+            uint8_t ret = initIMU();
+            if( ret != 0 )
+                imu_is_initialized = false;
+            else
+                imu_is_initialized = true;
+
+            if(imu_is_initialized)
+                nh.loginfo("IMU Initialized");
+            else
+            {
+                if( ret == 1 )
+                    nh.logfatal("(1) IMU failed to initialize. Check your IMU connection.");
+                else if( ret == 2 )
+                    nh.logfatal("(2) IMU failed to initialize. Check your IMU connection.");
+                else if( ret == 3 )
+                    nh.logfatal("(3) IMU failed to initialize. Check your IMU connection.");
+
+            }
+        }
+        else
+        {
+            publishIMU();
+        }
+        prev_imu_time = millis();
+    }
+
+    //change DEBUG to 0 if you don't want to display
+    if(DEBUG)
+    {
+        if ((millis() - prev_debug_time) >= (1000 / DEBUG_RATE))
+        {
+            printDebug();
+            prev_debug_time = millis();
+        }
+    }
+    if ((millis() - prev_blink_time) >= (1000 / BLINK_RATE))
+    {
+        if( b_Blink )
+        {
+            b_Blink = false;
+            digitalWrite(TEENSY_LED_PIN, HIGH);
+        }
+        else
+        {
+	    b_Blink = true;
+            digitalWrite(TEENSY_LED_PIN, LOW);
+        }
+        prev_blink_time = millis();
+    }
+    
+    //call all the callbacks waiting to be called
+    nh.spinOnce();
+}
+/*
+void PIDCallback(const lino_msgs::PID& pid)
+{
+    //callback function every time PID constants are received from lino_pid for tuning
+    //this callback receives pid object where P,I, and D constants are stored
+    motor_right_pid.updateConstants(pid.p, pid.i, pid.d);
+    motor_left_pid.updateConstants(pid.p, pid.i, pid.d);
+}
+*/
+void commandCallback(const geometry_msgs::Twist& cmd_msg)
+{
+    //callback function every time linear and angular speed is received from 'cmd_vel' topic
+    //this callback function receives cmd_msg object where linear and angular speed are stored
+    g_req_linear_vel_x = cmd_msg.linear.x;
+    g_req_linear_vel_y = cmd_msg.linear.y;
+    g_req_angular_vel_z = cmd_msg.angular.z;
+
+    g_prev_command_time = millis();
+}
+
+void ioCallback(const std_msgs::Byte & io_msg)
+{
+    if( (io_msg.data & (1 << 0) ) != 0 )
+    {
+        b_Door_Active = true;
+        prev_io_time = millis(); 
+        digitalWrite(AUTO_DOOR_PIN_1, HIGH);
+        digitalWrite(AUTO_DOOR_PIN_2, LOW);
+    }
+    else if( (io_msg.data & (1 << 1) ) != 0 ) 
+    {
+        digitalWrite(AUTO_DOOR_PIN_1, LOW);
+        digitalWrite(AUTO_DOOR_PIN_2, HIGH);
+    }
+    if( (io_msg.data & (1 << 2)) != 0 )
+    {
+        int emergency_in = digitalRead(EMERGENCY_PIN);
+        if( emergency_in == 0 )
+        {
+            b_Emergency = false;
+            rbStates_msg.data[0] = 0;
+            rbStates_pub.publish(&rbStates_msg);
+        }
+        else if( emergency_in == 1 )
+        {
+            b_Emergency = true;
+            rbStates_msg.data[0] = 1;
+            rbStates_pub.publish(&rbStates_msg);
+        }
+    }
+}
+
+void moveBase()
+{
+    uint8_t result;
+    double current_rpm_left = 0;
+    double current_rpm_right = 0;
+    /*result = modbus_drive_left.readHoldingRegisters( REG_ENCODER, 2 );
+    if( result == modbus_drive_left.ku8MBSuccess )
+    {
+         uint16_t lower_byte = modbus_drive_left.getResponseBuffer(0);
+         uint16_t upper_byte = modbus_drive_left.getResponseBuffer(1);
+         int32_t encoder = upper_byte << 16 | lower_byte;
+         current_rpm_left = motor_encoder_left.getRPM(-encoder);
+    }
+    else 
+    {
+        if( b_DRV400 )
+        {
+            b_DRV400 = false;
+            rbStates_msg.data[3] = 0;
+            rbStates_pub.publish(&rbStates_msg);
+        }
+        return;
+    }
+    delay(MODBUS_WAIT_TIME);
+    result = modbus_drive_right.readHoldingRegisters( REG_ENCODER, 2 );
+    if( result == modbus_drive_right.ku8MBSuccess )
+    {
+         uint16_t lower_byte = modbus_drive_right.getResponseBuffer(0);
+         uint16_t upper_byte = modbus_drive_right.getResponseBuffer(1);
+         int32_t encoder = upper_byte << 16 | lower_byte;
+         current_rpm_right = motor_encoder_right.getRPM(encoder);
+    }
+    else 
+    {
+        if( b_DRV400 )
+        {
+            b_DRV400 = false;
+            rbStates_msg.data[3] = 0;
+            rbStates_pub.publish(&rbStates_msg);
+        }
+        return;
+    }
+    delay(MODBUS_WAIT_TIME); 
+    */
+    /*
+    //get the required rpm for each motor based on required velocities, and base used
+    double current_rpm_left = -motor_encoder_right.getRPM();
+    double current_rpm_right = motor_encoder_left.getRPM();
+    if( ctr_mode == ABR_BRAKE_MODE )
+    {
+        motor_right_pid.reset();
+        motor_left_pid.reset();
+
+        motor_right_controller.spin(0);
+        motor_left_controller.spin(0);
+        if( !b_Move )
+        {
+            b_Move = false;
+            digitalWrite(STATUS_LED_PIN, LOW);
+        }
+    }
+    else
+    { 
+        if( ctr_mode == AUTO_MODE )
+        { 
+            Kinematics::rpm req_rpm = kinematics.getRPM(g_req_linear_vel_x, g_req_linear_vel_y, g_req_angular_vel_z);
+    	    target_motor_rpm_right = req_rpm.motor_right;
+            target_motor_rpm_left = req_rpm.motor_left;
+
+            //smooth_motor_rpm_right = target_motor_rpm_right;
+            //smooth_motor_rpm_left = target_motor_rpm_left;
+        }
+        //else
+        {
+        //the required rpm is capped at -/+ MAX_RPM to prevent the PID from having too much error
+        //the PWM value sent to the motor driver is the calculated PID based on required RPM vs measured RPM
+            smooth_motor_rpm_right = motor_right_profilegen.update( target_motor_rpm_right ); 
+            smooth_motor_rpm_left = motor_left_profilegen.update( target_motor_rpm_left ); 
+        }
+        //get the current speed of each motor
+        int cmd_rpm1 = motor_right_pid.compute(smooth_motor_rpm_right, current_rpm_left);
+        int cmd_rpm2 = -motor_left_pid.compute(smooth_motor_rpm_left, current_rpm_right);
+        int abs_cmd1 = abs(cmd_rpm1);
+        int abs_cmd2 = abs(cmd_rpm2);
+        if( (abs_cmd1 > 12 || abs_cmd2 > 12 ) && !b_Move )
+        {
+            b_Move = true;
+            digitalWrite(STATUS_LED_PIN, HIGH);
+        }
+        else if( abs_cmd1 <= 12 && abs_cmd2 <= 12 && b_Move )
+        {
+            b_Move = false;
+            digitalWrite(STATUS_LED_PIN, LOW);
+        }
+        motor_right_controller.spin(cmd_rpm1);
+        motor_left_controller.spin(cmd_rpm2);
+    }  
+    */
+    Kinematics::rpm req_rpm = kinematics.getRPM(g_req_linear_vel_x, g_req_linear_vel_y, g_req_angular_vel_z);
+    target_motor_rpm_left = req_rpm.motor1;
+    target_motor_rpm_right = req_rpm.motor2;
+    smooth_motor_rpm_left = static_cast<int16_t>(motor_left_profilegen.update( -target_motor_rpm_left )); 
+    smooth_motor_rpm_right = static_cast<int16_t>(motor_right_profilegen.update( target_motor_rpm_right )); 
+    /*
+    result = modbus_drive_left.writeSingleRegister( REG_TARGET_SPEED, smooth_motor_rpm_left );
+    if( result != modbus_drive_left.ku8MBSuccess )
+    {
+        if( b_DRV400 ) 
+        {
+            b_DRV400 = false;
+            rbStates_msg.data[3] = 0;
+            rbStates_pub.publish(&rbStates_msg);
+        }
+        return;
+    }
+    delay(MODBUS_WAIT_TIME);
+    result = modbus_drive_right.writeSingleRegister( REG_TARGET_SPEED, smooth_motor_rpm_right );
+    if( result != modbus_drive_right.ku8MBSuccess )
+    {
+        if( b_DRV400 )
+        {
+            b_DRV400 = false;
+            rbStates_msg.data[3] = 0;
+            rbStates_pub.publish(&rbStates_msg);
+        }
+        return;
+    }
+    */
+    Kinematics::velocities current_vel;
+    current_vel = kinematics.getVelocities(current_rpm_left, current_rpm_right, 0, 0);//, current_rpm3, current_rpm4);
+    
+    //pass velocities to publisher object
+    raw_vel_msg.linear_x = current_vel.linear_x;
+    raw_vel_msg.linear_y = current_vel.linear_y;
+    raw_vel_msg.angular_z = current_vel.angular_z;
+    //publish raw_vel_msg
+    raw_vel_pub.publish(&raw_vel_msg);
+    
+    if(DEBUG)
+    {
+        gBuffers[0] = current_rpm_left;
+        gBuffers[1] = current_rpm_right;
+        gBuffers[2] = smooth_motor_rpm_left;
+        gBuffers[3] = smooth_motor_rpm_right;
+    }
+    
+    if( !b_DRV400 )
+    {
+        b_DRV400 = true;
+        rbStates_msg.data[3] = 1;
+        rbStates_pub.publish(&rbStates_msg);
+    }
+}
+
+void stopBase()
+{
+    g_req_linear_vel_x = 0;
+    g_req_linear_vel_y = 0;
+    g_req_angular_vel_z = 0;
+}
+
+void publishIMU()
+{
+    //pass accelerometer data to imu object
+    raw_imu_msg.linear_acceleration = readAccelerometer();
+
+    //pass gyroscope data to imu object
+    raw_imu_msg.angular_velocity = readGyroscope();
+
+    //pass accelerometer data to imu object
+    raw_imu_msg.magnetic_field = readMagnetometer();
+
+    //publish raw_imu_msg
+    raw_imu_pub.publish(&raw_imu_msg);
+}
+
+float mapFloat(float x, float in_min, float in_max, float out_min, float out_max)
+{
+    return (x - in_min) * (out_max - out_min) / (in_max - in_min) + out_min;
+}
+
+void printDebug()
+{
+//    return;
+    char buffer[50];
+     
+    sprintf( buffer, "%d %d %d %d %d %d", gBuffers[0], gBuffers[1], gBuffers[2], gBuffers[3], gBuffers[4], gBuffers[5]);
+    nh.loginfo(buffer);
+    /*
+    sprintf (buffer, "Encoder FrontLeft  : %ld", -motor_encoder_right.read());
+    nh.loginfo(buffer);
+    sprintf (buffer, "Encoder FrontRight : %ld", motor_encoder_left.read());
+    nh.loginfo(buffer);
+    */
+}
+
